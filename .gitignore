@@ -1,0 +1,19 @@
+## Build
+bin/
+obj/
+_buildcheck/
+dist/
+dist2.zip
+*.user
+
+## IDE
+.vs/
+.idea/
+*.suo
+*.userosscache
+*.sln.docstates
+
+## OS
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,40 @@
+{
+  "engines": [
+    {
+      "id": "jaxe-nvidia",
+      "name": "JAXE NVIDIA",
+      "downloadUrl": "https://download.catecnofan.com/jaxe-nvidia-v2026.12.03.1.zip",
+      "relativeExe": "",
+      "arguments": "",
+      "notes": "Compila shaders y después las pipelines.",
+      "console": "series-s"
+    },
+    {
+      "id": "darner",
+      "name": "Darner",
+      "downloadUrl": "https://download.catecnofan.com/darner.zip",
+      "relativeExe": "",
+      "arguments": "",
+      "notes": "Runtime aparte. Su caché no se mezcla con la de los otros.",
+      "console": "series-s"
+    },
+    {
+      "id": "victory",
+      "name": "Victory",
+      "downloadUrl": "https://download.catecnofan.com/VIctory-0.1.1-windows-x64.zip",
+      "relativeExe": "",
+      "arguments": "",
+      "notes": "Runtime de referencia. Compila shaders y pipelines en su propia caché.",
+      "console": "series-s"
+    },
+    {
+      "id": "jaxe-amd",
+      "name": "JAXE AMD",
+      "downloadUrl": "https://download.catecnofan.com/jaxe-amd-v2026.12.03.1.zip",
+      "relativeExe": "",
+      "arguments": "",
+      "notes": "Compila shaders y después las pipelines.",
+      "console": "series-s"
+    }
+  ]
+}
