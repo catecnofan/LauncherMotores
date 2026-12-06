@@ -333,32 +333,86 @@ static class GameLaunch
             throw new InvalidOperationException("darner rig terminó con código " + process.ExitCode + ".");
     }
 
-    public static bool VictoryShadersReady(EngineEntry engine, string cacheFolder)
+    // Stamp tras compile OK (exe|perfil). Sin stamp no asumimos listo, salvo bootstrap de caché ya hecha.
+    public static bool ShadersReady(EngineEntry engine, string cacheFolder)
     {
-        if (EngineOptions.Kind(engine) != EngineKind.Victory)
+        var kind = EngineOptions.Kind(engine);
+        if (kind is not (EngineKind.Victory or EngineKind.JaxeNvidia or EngineKind.JaxeAmd))
+            return false;
+        if (CountShaderCacheFiles(cacheFolder) <= 0)
             return false;
 
-        var shaders = Path.Combine(cacheFolder, "shaders");
-        if (!Directory.Exists(shaders))
-            return false;
-
-        if (!Directory.EnumerateFiles(shaders, "*", SearchOption.AllDirectories).Any())
-            return false;
-
-        // Solo cuenta stamp escrito tras un compile con exit 0 (MarkVictoryShadersReady).
+        var expected = ShaderStamp(engine);
         var stamp = Path.Combine(cacheFolder, "shaders-stamp.txt");
-        if (!File.Exists(stamp))
-            return false;
+        try
+        {
+            if (File.Exists(stamp) &&
+                string.Equals(File.ReadAllText(stamp).Trim(), expected, StringComparison.Ordinal))
+                return true;
 
-        return string.Equals(File.ReadAllText(stamp).Trim(), VictoryShaderStamp(engine), StringComparison.Ordinal);
+            // Caché ya poblada (PC que compiló antes del stamp): adoptar una vez, no forzar horas.
+            if (CountShaderCacheFiles(cacheFolder) < 1000)
+                return false;
+            MarkShadersReady(engine, cacheFolder);
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
-    public static void MarkVictoryShadersReady(EngineEntry engine, string cacheFolder)
+    public static bool VictoryShadersReady(EngineEntry engine, string cacheFolder) =>
+        EngineOptions.Kind(engine) == EngineKind.Victory && ShadersReady(engine, cacheFolder);
+
+    public static void MarkShadersReady(EngineEntry engine, string cacheFolder)
     {
-        if (EngineOptions.Kind(engine) != EngineKind.Victory)
+        var kind = EngineOptions.Kind(engine);
+        if (kind is not (EngineKind.Victory or EngineKind.JaxeNvidia or EngineKind.JaxeAmd))
             return;
         Directory.CreateDirectory(cacheFolder);
-        File.WriteAllText(Path.Combine(cacheFolder, "shaders-stamp.txt"), VictoryShaderStamp(engine));
+        File.WriteAllText(Path.Combine(cacheFolder, "shaders-stamp.txt"), ShaderStamp(engine));
+    }
+
+    public static void MarkVictoryShadersReady(EngineEntry engine, string cacheFolder) =>
+        MarkShadersReady(engine, cacheFolder);
+
+    // Darner preload = shaders+pipelines juntos. Un solo stamp.
+    public static bool DarnerReady(EngineEntry engine, string cacheFolder)
+    {
+        if (EngineOptions.Kind(engine) != EngineKind.Darner)
+            return false;
+        if (CountShaderCacheFiles(cacheFolder) <= 0)
+            return false;
+
+        var expected = PipelineStamp(engine);
+        var stamp = Path.Combine(cacheFolder, "darner-stamp.txt");
+        try
+        {
+            if (File.Exists(stamp) &&
+                string.Equals(File.ReadAllText(stamp).Trim(), expected, StringComparison.Ordinal))
+                return true;
+
+            var warmDone = Path.Combine(cacheFolder, "pipelines", "warm-done.txt");
+            if (!File.Exists(warmDone) || new FileInfo(warmDone).Length == 0)
+                return false;
+            if (CountShaderCacheFiles(cacheFolder) < 1000)
+                return false;
+            MarkDarnerReady(engine, cacheFolder);
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    public static void MarkDarnerReady(EngineEntry engine, string cacheFolder)
+    {
+        if (EngineOptions.Kind(engine) != EngineKind.Darner)
+            return;
+        Directory.CreateDirectory(cacheFolder);
+        File.WriteAllText(Path.Combine(cacheFolder, "darner-stamp.txt"), PipelineStamp(engine));
     }
 
     // warm ya hecho para este exe/perfil. No volver a warm en cada Lanzar.
@@ -382,7 +436,7 @@ static class GameLaunch
             var warmDone = Path.Combine(cacheFolder, "pipelines", "warm-done.txt");
             if (!File.Exists(warmDone) || new FileInfo(warmDone).Length == 0)
                 return false;
-            if (kind == EngineKind.Victory && !VictoryShadersReady(engine, cacheFolder))
+            if (kind == EngineKind.Victory && !ShadersReady(engine, cacheFolder))
                 return false;
 
             MarkPipelinesReady(engine, cacheFolder);
@@ -457,15 +511,7 @@ static class GameLaunch
         }
     }
 
-    static string VictoryShaderStamp(EngineEntry engine)
-    {
-        var exe = FindEngineExe(engine);
-        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(exe)));
-        var rays = engine.Rays is "software" or "hardware" ? "rt" : "nort";
-        return hash + "|" + engine.Console + "|" + rays;
-    }
-
-    static string PipelineStamp(EngineEntry engine)
+    static string ShaderStamp(EngineEntry engine)
     {
         var exe = FindEngineExe(engine);
         var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(exe)));
@@ -477,6 +523,10 @@ static class GameLaunch
 
         return hash + "|" + engine.Console;
     }
+
+    static string VictoryShaderStamp(EngineEntry engine) => ShaderStamp(engine);
+
+    static string PipelineStamp(EngineEntry engine) => ShaderStamp(engine);
 
     public static async Task RunToolAsync(
         EngineEntry engine,

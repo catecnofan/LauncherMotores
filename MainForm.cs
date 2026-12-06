@@ -725,14 +725,12 @@ sealed class MainForm : Form
         }
 
         var cache = GameLaunch.CacheFor(_current, _config.CachePath);
-        if (title == "Shaders" &&
-            EngineOptions.Kind(_current) == EngineKind.Victory &&
-            GameLaunch.VictoryShadersReady(_current, cache))
+        if (title == "Shaders" && GameLaunch.ShadersReady(_current, cache))
         {
             _progress.Marquee = false;
             _progress.Value = 100;
             _meter.Text = "100%";
-            Say("Shaders ya listos. Victory no los vuelve a traducir.");
+            Say("Shaders ya listos. No se vuelven a traducir.");
             Tech("Stamp de shaders OK · caché " + cache);
             return;
         }
@@ -744,6 +742,16 @@ sealed class MainForm : Form
             _meter.Text = "100%";
             Say("Pipelines ya calentadas. No se vuelven a compilar.");
             Tech("Stamp de pipelines OK · caché " + cache);
+            return;
+        }
+
+        if (title == "Todo" && GameLaunch.DarnerReady(_current, cache))
+        {
+            _progress.Marquee = false;
+            _progress.Value = 100;
+            _meter.Text = "100%";
+            Say("Darner ya precompilado. No se vuelve a correr preload.");
+            Tech("Stamp Darner OK · caché " + cache);
             return;
         }
 
@@ -793,10 +801,12 @@ sealed class MainForm : Form
 
             var progress = new Progress<string>(OnEngineLine);
             await GameLaunch.RunToolAsync(_current, _config.GamePath, cache, arguments, progress, _job!.Token);
-            if (title == "Shaders" && EngineOptions.Kind(_current) == EngineKind.Victory)
-                GameLaunch.MarkVictoryShadersReady(_current, cache);
+            if (title == "Shaders")
+                GameLaunch.MarkShadersReady(_current, cache);
             if (title == "Pipelines")
                 GameLaunch.MarkPipelinesReady(_current, cache);
+            if (title == "Todo" && kind == EngineKind.Darner)
+                GameLaunch.MarkDarnerReady(_current, cache);
             if (kind is EngineKind.JaxeNvidia or EngineKind.JaxeAmd or EngineKind.Darner)
             {
                 var endFiles = GameLaunch.CountShaderCacheFiles(cache);
