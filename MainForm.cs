@@ -47,8 +47,10 @@ sealed class MainForm : Form
     long _etaAt;
     double _etaLeft;
     int _shadersSeen;
+    int _shaderBaseline;
     int _pipelinesKnown = -1;
     int _pipelinesToMake = -1;
+    int _pipelinesMade = -1;
     bool _sawPipelinePhase;
     readonly FrostBox _log = new("Registro")
     {
@@ -385,6 +387,7 @@ sealed class MainForm : Form
         };
         _actionsPanel = panel;
         panel.Controls.Add(MakeButton("Configuración", (_, _) => OpenConfigPopup()));
+        panel.Controls.Add(MakeButton("Conseguir DLSS", async (_, _) => await EnsureDlssAsync()));
         _shadersButton = MakeButton("Compilar shaders", async (_, _) => await CompileAsync("Shaders", ["shaders", _gamePath.Text.Trim()]));
         panel.Controls.Add(_shadersButton);
         _pipelinesButton = MakeButton("Compilar pipelines", async (_, _) => await CompileAsync("Pipelines", ["pipelines"]));
@@ -393,7 +396,7 @@ sealed class MainForm : Form
         panel.Controls.Add(_compileAllButton);
         _cancelButton = MakeButton("Cancelar", (_, _) => CancelCompile());
         panel.Controls.Add(_cancelButton);
-        _playButton = MakeButton("Lanzar", (_, _) => Play());
+        _playButton = MakeButton("Lanzar", async (_, _) => await PlayAsync());
         panel.Controls.Add(_playButton);
         UpdateActionButtons();
         _compare.AutoSize = false;
@@ -430,11 +433,28 @@ sealed class MainForm : Form
             Dock = DockStyle.Fill,
             AutoSize = true,
             WrapContents = true,
-            Padding = new Padding(14),
+            Padding = new Padding(14, 14, 14, 8),
             BackColor = Color.FromArgb(28, 14, 36),
         };
         foreach (Control child in _configPark.Controls.Cast<Control>().ToArray())
             host.Controls.Add(child);
+
+        var ok = MakeButton("OK", (_, _) =>
+        {
+            StoreOptions();
+            Persist();
+            _configPopup?.Close();
+        });
+        ok.Width = 100;
+        var buttons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 52,
+            FlowDirection = FlowDirection.RightToLeft,
+            Padding = new Padding(14, 6, 14, 10),
+            BackColor = Color.FromArgb(28, 14, 36),
+        };
+        buttons.Controls.Add(ok);
 
         var popup = new Form
         {
@@ -446,9 +466,11 @@ sealed class MainForm : Form
             MaximizeBox = false,
             BackColor = Color.FromArgb(28, 14, 36),
             ForeColor = Color.White,
-            ClientSize = new Size(560, 140),
+            ClientSize = new Size(560, 190),
+            AcceptButton = ok,
         };
         popup.Controls.Add(host);
+        popup.Controls.Add(buttons);
         popup.FormClosed += (_, _) =>
         {
             foreach (Control child in host.Controls.Cast<Control>().ToArray())
@@ -661,6 +683,11 @@ sealed class MainForm : Form
             Say(engine.Name + " descargado.");
             Tech(engine.Name + " en " + folder);
             Tech("Ejecutable: " + GameLaunch.FindEngineExe(engine));
+            var seedCache = GameLaunch.CacheFor(engine, _config.CachePath);
+            var seeded = GameLaunch.SeedPipelineBook(
+                engine, seedCache, folder, new Progress<string>(line => Tech(line)));
+            if (seeded > 0)
+                Tech("Pipelines del CDN inyectadas en " + Path.Combine(seedCache, "pipelines"));
         }
         catch (OperationCanceledException)
         {
@@ -710,6 +737,16 @@ sealed class MainForm : Form
             return;
         }
 
+        if (title == "Pipelines" && GameLaunch.PipelinesReady(_current, cache))
+        {
+            _progress.Marquee = false;
+            _progress.Value = 100;
+            _meter.Text = "100%";
+            Say("Pipelines ya calentadas. No se vuelven a compilar.");
+            Tech("Stamp de pipelines OK · caché " + cache);
+            return;
+        }
+
         if (!BeginJob())
             return;
         System.Windows.Forms.Timer? diskWatch = null;
@@ -722,6 +759,7 @@ sealed class MainForm : Form
             if (kind is EngineKind.JaxeNvidia or EngineKind.JaxeAmd or EngineKind.Darner)
             {
                 var startFiles = GameLaunch.CountShaderCacheFiles(cache);
+                _shaderBaseline = startFiles;
                 Tech("Shaders en caché al empezar: " + startFiles);
                 diskWatch = new System.Windows.Forms.Timer { Interval = 1000 };
                 diskWatch.Tick += (_, _) =>
@@ -729,16 +767,24 @@ sealed class MainForm : Form
                     if (_job is null || _meterPhase != "shaders")
                         return;
                     var files = GameLaunch.CountShaderCacheFiles(cache);
-                    if (files <= startFiles)
+                    _shadersSeen = Math.Max(_shadersSeen, files);
+                    // Progreso = archivos NUEVOS de esta corrida, no el total absoluto de la caché.
+                    var gained = Math.Max(0, files - startFiles);
+                    if (gained <= 0)
                     {
-                        _meter.Text = "Compilando shaders… Puede tardar varios minutos (" + Count(files) + " en caché)";
+                        // Solo _meterStage: si se escribe _meter.Text acá, pelea con _clock→PaintMeter (titila).
+                        _meterStage = files > 0
+                            ? "Shaders en caché (" + Count(files) + ") · esperando progreso…"
+                            : "Compilando shaders… Puede tardar varios minutos";
+                        PaintMeter();
                         return;
                     }
 
-                    _shadersSeen = Math.Max(_shadersSeen, files);
+                    _done = gained;
                     if (_knownTotal is not > 0)
-                        _knownTotal = Math.Max(files + 500, 25000);
-                    _done = files;
+                        _knownTotal = Math.Max(gained + 500, 1000);
+                    else if (gained >= _knownTotal.Value)
+                        _knownTotal = gained + 500;
                     _meterStage = "Traduciendo shaders… Puede tardar varios minutos";
                     PaintMeter();
                 };
@@ -749,6 +795,8 @@ sealed class MainForm : Form
             await GameLaunch.RunToolAsync(_current, _config.GamePath, cache, arguments, progress, _job!.Token);
             if (title == "Shaders" && EngineOptions.Kind(_current) == EngineKind.Victory)
                 GameLaunch.MarkVictoryShadersReady(_current, cache);
+            if (title == "Pipelines")
+                GameLaunch.MarkPipelinesReady(_current, cache);
             if (kind is EngineKind.JaxeNvidia or EngineKind.JaxeAmd or EngineKind.Darner)
             {
                 var endFiles = GameLaunch.CountShaderCacheFiles(cache);
@@ -827,6 +875,22 @@ sealed class MainForm : Form
                 Fill(_extra, ["Panel F3", "Sin panel"], engine.Panel ? 0 : 1);
                 Hide(_windowMode);
                 break;
+            case EngineKind.Darner:
+                Fill(_image, ["DLSS Perf", "DLSS Quality", "DLSS Balanced", "DLAA", "Sin DLSS"],
+                    engine.Image.Trim().ToLowerInvariant() switch
+                    {
+                        "quality" => 1,
+                        "balanced" => 2,
+                        "dlaa" => 3,
+                        "off" or "native" => 4,
+                        _ => 0,
+                    });
+                Hide(_frameGen);
+                Fill(_fps, ["Sin tope", "30 fps", "60 fps", "120 fps"], engine.Fps switch { "30" => 1, "60" => 2, "120" => 3, _ => 0 });
+                Hide(_rays);
+                Hide(_extra);
+                Hide(_windowMode);
+                break;
             default:
                 Hide(_image);
                 Hide(_frameGen);
@@ -879,12 +943,57 @@ sealed class MainForm : Form
                 _current.Rays = _rays.SelectedIndex == 1 ? "software" : "off";
                 _current.Panel = _extra.SelectedIndex == 0;
                 break;
+            case EngineKind.Darner:
+                _current.Image = _image.SelectedIndex switch
+                {
+                    1 => "quality",
+                    2 => "balanced",
+                    3 => "dlaa",
+                    4 => "off",
+                    _ => "performance",
+                };
+                _current.FrameGen = false;
+                _current.Fps = _fps.SelectedIndex switch { 1 => "30", 2 => "60", 3 => "120", _ => "uncapped" };
+                break;
         }
 
         UpdatePipelinesButtonState();
     }
 
-    void Play()
+    async Task EnsureDlssAsync()
+    {
+        if (_job is not null)
+        {
+            Say("Esperá a que termine la descarga o la compilación.");
+            return;
+        }
+
+        if (!BeginJob())
+            return;
+        try
+        {
+            Say(GameLaunch.NvidiaSdkReady()
+                ? "DLSS ya está. Verificando…"
+                : "Coniguiendo archivos DLSS/Streamline…");
+            await Task.Run(() => GameLaunch.EnsureNvidiaSdk(new Progress<string>(line =>
+            {
+                BeginInvoke(() => Tech(line));
+            })));
+            Say("DLSS listo. En Configuración elegí el modo y lanzá el motor.");
+            Tech("Streamline: " + GameLaunch.StreamlineBin());
+        }
+        catch (Exception ex)
+        {
+            Say("No se pudieron conseguir los archivos DLSS.");
+            Tech(ex.ToString());
+        }
+        finally
+        {
+            EndJob();
+        }
+    }
+
+    async Task PlayAsync()
     {
         try
         {
@@ -902,12 +1011,67 @@ sealed class MainForm : Form
             var tight = GameLaunch.LowMemoryWarning();
             if (tight != null)
                 Say(tight);
+
+            var kind = EngineOptions.Kind(_current);
+            if (GameLaunch.WantsNvidiaDlss(_current) && !GameLaunch.NvidiaSdkReady())
+            {
+                Say("Faltan archivos DLSS. Conseguiéndolos…");
+                try
+                {
+                    await Task.Run(() => GameLaunch.EnsureNvidiaSdk(new Progress<string>(line => Tech(line))));
+                }
+                catch (Exception ex)
+                {
+                    Tech(ex.ToString());
+                    Say("No pude bajar DLSS. El juego puede abrir sin upscale NVIDIA.");
+                }
+            }
+
+            if (kind is EngineKind.JaxeNvidia or EngineKind.JaxeAmd or EngineKind.Victory)
+            {
+                GameLaunch.SeedPipelineBook(
+                    _current, cache, null, new Progress<string>(line => Tech(line)));
+            }
+
+            if (kind is EngineKind.JaxeNvidia or EngineKind.JaxeAmd)
+            {
+                // JAXE: shaders + warm del book (barra/logs), después play-nvidia -NoPrecompile.
+                Say("Precompilando antes de abrir…");
+                await CompileAsync("Shaders", ["shaders", _config.GamePath]);
+                if (GameLaunch.HasPipelineBook(cache))
+                    await CompileAsync("Pipelines", ["pipelines"]);
+            }
+            else if (kind == EngineKind.Victory)
+            {
+                // Victory: shaders si hace falta; warm completo del book (no --used).
+                Say("Preparando Victory…");
+                await CompileAsync("Shaders", ["shaders", _config.GamePath]);
+                if (PipelinesButtonEnabled(_current))
+                    await CompileAsync("Pipelines", ["pipelines"]);
+            }
+            else if (kind == EngineKind.Darner)
+            {
+                // Preset auto sin Y/n; preload con barra; play sin consola interactiva.
+                Say("Preparando Darner…");
+                try
+                {
+                    await Task.Run(() => GameLaunch.EnsureDarnerBaseSettings(
+                        new Progress<string>(line => Tech(line))));
+                }
+                catch (Exception ex)
+                {
+                    Tech(ex.ToString());
+                    Say("No pude aplicar el preset automático de Darner. Sigo igual.");
+                }
+                await CompileAsync("Todo", ["shaders", _config.GamePath]);
+            }
+
             Say("Abriendo el juego…");
             Tech("Lanzando " + _current.Name + ": " + EngineOptions.Describe(_current) + ".");
             var process = GameLaunch.Start(_current, _config.GamePath, cache);
             var name = _current.Name;
             var engineId = _current.Id;
-            if (EngineOptions.Kind(_current) == EngineKind.Victory)
+            if (kind == EngineKind.Victory)
             {
                 MarkVictoryFirstRun(_current);
                 UpdatePipelinesButtonState();
@@ -992,12 +1156,16 @@ sealed class MainForm : Form
         _jobStart = Environment.TickCount64;
         _done = 0;
         _etaDone = 0;
+        _etaLeft = 0;
         _shadersSeen = 0;
+        _shaderBaseline = 0;
         _pipelinesKnown = -1;
         _pipelinesToMake = -1;
+        _pipelinesMade = -1;
         _sawPipelinePhase = false;
-        // Solo totales reales guardados; nada de inventar 25800.
-        _knownTotal = ReadTotal(cache, kind);
+        // Totales de corridas anteriores solo como pista; el progreso es de ESTA corrida.
+        _knownTotal = null;
+        _shaderBaseline = GameLaunch.CountShaderCacheFiles(cache);
         _progress.Value = 0;
         _progress.Marquee = true;
         if (kind == "Pipelines")
@@ -1045,12 +1213,25 @@ sealed class MainForm : Form
                 return;
             }
 
-            if (_pipelinesToMake > 0 && _done > 0 && _done < _pipelinesToMake)
+            // Darner: "N made in" es el warm real; la librería (~4k) es un subconjunto, no incompleto.
+            var made = _pipelinesMade > 0 ? _pipelinesMade : _done;
+            var target = _pipelinesToMake > 0 ? _pipelinesToMake : _pipelinesKnown;
+            if (target > 0 && made > 0 && made < target && _pipelinesMade < 0)
             {
-                _progress.Value = Math.Clamp((int)Math.Round(_done * 100.0 / _pipelinesToMake), 1, 99);
+                _progress.Value = Math.Clamp((int)Math.Round(made * 100.0 / target), 1, 99);
                 _meter.Text = _progress.Value + "% · pipelines incompletas";
                 Say("Compilación terminó, pero no se calentaron todas las pipelines (" +
-                    Count(_done) + " / " + Count(_pipelinesToMake) + ").");
+                    Count(made) + " / " + Count(target) + ").");
+                return;
+            }
+
+            if (_pipelinesMade > 0)
+            {
+                _progress.Value = 100;
+                _meter.Text = "100%";
+                Say(title == "Todo" && _shadersSeen > 0
+                    ? "Shaders listos (" + Count(_shadersSeen) + "). Pipelines calentadas (" + Count(_pipelinesMade) + ")."
+                    : "Pipelines calentadas (" + Count(_pipelinesMade) + ").");
                 return;
             }
         }
@@ -1082,6 +1263,7 @@ sealed class MainForm : Form
         {
             _done = 0;
             _etaDone = 0;
+            _etaLeft = 0;
             _jobStart = Environment.TickCount64;
             _knownTotal = ReadTotal(cache, phase == "pipelines" ? "Pipelines" : "Shaders");
             _progress.Value = 0;
@@ -1220,16 +1402,30 @@ sealed class MainForm : Form
         var doneMatch = System.Text.RegularExpressions.Regex.Match(line, @"(\d+) shaders in the cache");
         if (!doneMatch.Success)
             return;
-        var done = int.Parse(doneMatch.Groups[1].Value);
+        var absolute = int.Parse(doneMatch.Groups[1].Value);
+        _shadersSeen = Math.Max(_shadersSeen, absolute);
+        // Progreso de esta corrida = lo que creció la caché desde el baseline.
+        var gained = Math.Max(0, absolute - _shaderBaseline);
         var bad = System.Text.RegularExpressions.Regex.Match(line, @"(\d+) do not translate");
         if (bad.Success)
         {
-            var total = done + int.Parse(bad.Groups[1].Value);
+            var remainingBad = int.Parse(bad.Groups[1].Value);
+            var total = Math.Max(gained + remainingBad, absolute);
             _knownTotal = total;
-            SaveTotal(cache, "Shaders", total);
+            SaveTotal(cache, "Shaders", absolute);
         }
 
-        _done = done;
+        if (gained <= 0)
+        {
+            _meterStage = "Shaders en caché (" + Count(absolute) + ") · sin trabajo nuevo";
+            PaintMeter();
+            return;
+        }
+
+        _done = gained;
+        if (_knownTotal is not > 0)
+            _knownTotal = Math.Max(gained + 500, 1000);
+        _meterStage = "Traduciendo shaders… Puede tardar varios minutos";
         PaintMeter();
     }
 
@@ -1243,22 +1439,44 @@ sealed class MainForm : Form
             {
                 _done = 1;
                 _knownTotal = 1;
-                _progress.Marquee = false;
-                _progress.Value = 100;
-                _meter.Text = "100% · no hay pipelines nuevas";
+                _pipelinesMade = 0;
+                _meterStage = "100% · no hay pipelines nuevas";
+                PaintMeter();
                 return;
             }
 
             _knownTotal = total;
+            _pipelinesToMake = total;
             SaveTotal(cache, "Pipelines", total);
         }
+
+        // Warm terminó: "67689 made in 1672 s" — no confundir con la fase library.
+        var made = System.Text.RegularExpressions.Regex.Match(line, @"^(\d+) made in ");
+        if (made.Success)
+        {
+            var n = int.Parse(made.Groups[1].Value);
+            _pipelinesMade = n;
+            _done = Math.Max(1, n);
+            if (_knownTotal is not > 0 || _knownTotal.Value < n)
+                _knownTotal = Math.Max(n, 1);
+            _pipelinesToMake = Math.Max(_pipelinesToMake, n);
+            PaintMeter();
+            return;
+        }
+
+        // "N of M" del warm. Ignorar "N of M in the library" (subconjunto de carga).
+        if (line.Contains("library", StringComparison.OrdinalIgnoreCase))
+            return;
 
         var pair = System.Text.RegularExpressions.Regex.Match(line, @"(\d+) of (\d+)");
         if (pair.Success)
         {
             var done = int.Parse(pair.Groups[1].Value);
             var total = int.Parse(pair.Groups[2].Value);
+            if (total <= 0)
+                return;
             _knownTotal = total;
+            _pipelinesToMake = total;
             SaveTotal(cache, "Pipelines", total);
             _done = done;
             PaintMeter();
@@ -1289,7 +1507,16 @@ sealed class MainForm : Form
         if (_done != _etaDone)
         {
             var elapsed = Math.Max(1, (now - _jobStart) / 1000.0);
-            _etaLeft = (_knownTotal.Value - _done) * elapsed / _done;
+            var estimate = (_knownTotal.Value - _done) * elapsed / Math.Max(1, _done);
+            // Suavizar ETA: evita 80% → quedan 0s y al 81% saltar a 4s.
+            if (_etaLeft <= 0 || _etaDone <= 0)
+                _etaLeft = estimate;
+            else
+            {
+                var remainingNow = Math.Max(0, _etaLeft - (now - _etaAt) / 1000.0);
+                _etaLeft = remainingNow * 0.7 + estimate * 0.3;
+            }
+
             _etaAt = now;
             _etaDone = _done;
         }

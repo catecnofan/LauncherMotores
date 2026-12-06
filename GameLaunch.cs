@@ -107,6 +107,232 @@ static class GameLaunch
         }
     }
 
+    // CDN seed → caché del perfil. Solo Victory/JAXE. No pisa book existente. No toca host/warm-done.
+    public static int SeedPipelineBook(
+        EngineEntry engine,
+        string cacheFolder,
+        string? engineFolder = null,
+        IProgress<string>? output = null)
+    {
+        var kind = EngineOptions.Kind(engine);
+        if (kind is not (EngineKind.Victory or EngineKind.JaxeNvidia or EngineKind.JaxeAmd))
+            return 0;
+        if (HasPipelineBook(cacheFolder))
+            return 0;
+
+        var root = engineFolder;
+        if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            root = ConfigStore.InstallFolder(engine);
+        if (!Directory.Exists(root))
+            return 0;
+
+        var sourceBook = Path.Combine(root, "known-pipelines.bin");
+        if (!File.Exists(sourceBook) || new FileInfo(sourceBook).Length == 0)
+        {
+            sourceBook = Directory.EnumerateFiles(root, "known-pipelines.bin", SearchOption.AllDirectories)
+                .FirstOrDefault() ?? "";
+            if (sourceBook.Length == 0 || new FileInfo(sourceBook).Length == 0)
+                return 0;
+            root = Path.GetDirectoryName(sourceBook)!;
+        }
+
+        var dest = Path.Combine(cacheFolder, "pipelines");
+        Directory.CreateDirectory(dest);
+        var copied = 0;
+        foreach (var name in new[]
+                 {
+                     "known-pipelines.bin",
+                     "known-shaders.bin",
+                     "early-pipelines.txt",
+                     "static-samplers.txt",
+                 })
+        {
+            var from = Path.Combine(root, name);
+            if (!File.Exists(from) || new FileInfo(from).Length == 0)
+                continue;
+            File.Copy(from, Path.Combine(dest, name), overwrite: true);
+            copied++;
+            output?.Report("Seed pipelines: " + name);
+        }
+
+        if (copied > 0)
+            output?.Report("Book de pipelines listo en " + dest);
+        return copied;
+    }
+
+    public static string DarnerHome() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "darner");
+
+    public static string NvidiaSdkRoot() =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "LauncherMotores",
+            "nvidia-sdk");
+
+    public static string StreamlineBin() =>
+        Path.Combine(NvidiaSdkRoot(), "Streamline", "bin", "x64");
+
+    public static bool NvidiaSdkReady()
+    {
+        var bin = StreamlineBin();
+        return File.Exists(Path.Combine(bin, "sl.interposer.dll")) &&
+               File.Exists(Path.Combine(bin, "nvngx_dlss.dll"));
+    }
+
+    // Una sola carpeta compartida para JAXE / Victory / Darner (no tres copias en el CDN).
+    public static void EnsureNvidiaSdk(IProgress<string>? output = null)
+    {
+        if (NvidiaSdkReady())
+        {
+            output?.Report("DLSS/Streamline listo en " + StreamlineBin());
+            return;
+        }
+
+        var shared = NvidiaSdkRoot();
+        var darnerSdk = Path.Combine(DarnerHome(), "nvidia-sdk");
+        var darnerBin = Path.Combine(darnerSdk, "Streamline", "bin", "x64");
+        if (File.Exists(Path.Combine(darnerBin, "sl.interposer.dll")))
+        {
+            output?.Report("Copiando Streamline desde la carpeta de Darner…");
+            CopyDirectory(darnerSdk, shared);
+            if (NvidiaSdkReady())
+            {
+                output?.Report("DLSS/Streamline listo en " + StreamlineBin());
+                return;
+            }
+        }
+
+        output?.Report("Descargando DLSS/Streamline desde NVIDIA (~70 MB)…");
+        Directory.CreateDirectory(DarnerHome());
+        var exe = FindEngineExe(new EngineEntry { Id = "darner", Name = "Darner" });
+        var info = new ProcessStartInfo
+        {
+            FileName = exe,
+            WorkingDirectory = Path.GetDirectoryName(exe)!,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = true,
+        };
+        info.ArgumentList.Add("get-dlss");
+        info.Environment["DARNER_HOME"] = DarnerHome();
+        using (var process = Process.Start(info)
+            ?? throw new InvalidOperationException("No pude iniciar darner get-dlss."))
+        {
+            process.StandardInput.Close();
+            var stdout = process.StandardOutput.ReadToEnd();
+            var stderr = process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            if (!string.IsNullOrWhiteSpace(stdout))
+                output?.Report(stdout.Trim());
+            if (!string.IsNullOrWhiteSpace(stderr))
+                output?.Report(stderr.Trim());
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException("darner get-dlss terminó con código " + process.ExitCode + ".");
+        }
+
+        if (!Directory.Exists(darnerSdk))
+            throw new InvalidOperationException("get-dlss terminó pero no está " + darnerSdk + ".");
+        CopyDirectory(darnerSdk, shared);
+        if (!NvidiaSdkReady())
+            throw new InvalidOperationException("Faltan sl.interposer.dll / nvngx_dlss.dll en " + StreamlineBin() + ".");
+        output?.Report("DLSS/Streamline listo en " + StreamlineBin());
+    }
+
+    static void CopyDirectory(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var dir in Directory.GetDirectories(source, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(destination, Path.GetRelativePath(source, dir));
+            Directory.CreateDirectory(target);
+        }
+
+        foreach (var file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(destination, Path.GetRelativePath(source, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target, overwrite: true);
+        }
+    }
+
+    public static bool WantsNvidiaDlss(EngineEntry engine) =>
+        EngineOptions.Kind(engine) switch
+        {
+            EngineKind.JaxeNvidia => true,
+            EngineKind.Victory => engine.Image.Equals("dlss", StringComparison.OrdinalIgnoreCase),
+            EngineKind.Darner => !engine.Image.Equals("off", StringComparison.OrdinalIgnoreCase) &&
+                                 !engine.Image.Equals("native", StringComparison.OrdinalIgnoreCase),
+            _ => false,
+        };
+
+    static void ApplyNvidiaStreamline(EngineEntry engine, ProcessStartInfo info)
+    {
+        if (!NvidiaSdkReady())
+            return;
+        var bin = StreamlineBin();
+        switch (EngineOptions.Kind(engine))
+        {
+            case EngineKind.JaxeNvidia:
+                info.Environment["JAXE_STREAMLINE_DIR"] = bin;
+                info.Environment["JAXE_DLSS_DIR"] = bin;
+                break;
+            case EngineKind.Victory:
+                info.Environment["VICTORY_STREAMLINE_DIR"] = bin;
+                break;
+            case EngineKind.Darner:
+                info.Environment["DARNER_STREAMLINE_DIR"] = bin;
+                break;
+        }
+    }
+
+    // Como `darner rig --write`: preset LOW/auto para esta PC, sin pregunta Y/n.
+    // Si ya hay DARNER_MENU_AUTO, no toca nada.
+    public static void EnsureDarnerBaseSettings(IProgress<string>? output = null)
+    {
+        var home = DarnerHome();
+        Directory.CreateDirectory(home);
+        var settings = Path.Combine(home, "darner-settings.txt");
+        if (File.Exists(settings))
+        {
+            var text = File.ReadAllText(settings);
+            if (text.Contains("DARNER_MENU_AUTO=", StringComparison.Ordinal) &&
+                text.Contains("DARNER_MENU_PRESET=", StringComparison.Ordinal))
+                return;
+        }
+
+        var exe = FindEngineExe(new EngineEntry { Id = "darner", Name = "Darner" });
+        var info = new ProcessStartInfo
+        {
+            FileName = exe,
+            WorkingDirectory = Path.GetDirectoryName(exe)!,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = true,
+        };
+        info.ArgumentList.Add("rig");
+        info.ArgumentList.Add("--home");
+        info.ArgumentList.Add(home);
+        info.ArgumentList.Add("--write");
+        info.Environment["DARNER_HOME"] = home;
+        output?.Report("darner rig --write (preset automático para esta PC)");
+        using var process = Process.Start(info)
+            ?? throw new InvalidOperationException("No pude iniciar darner rig.");
+        process.StandardInput.Close();
+        var stdout = process.StandardOutput.ReadToEnd();
+        var stderr = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        if (!string.IsNullOrWhiteSpace(stdout))
+            output?.Report(stdout.Trim());
+        if (!string.IsNullOrWhiteSpace(stderr))
+            output?.Report(stderr.Trim());
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException("darner rig terminó con código " + process.ExitCode + ".");
+    }
+
     public static bool VictoryShadersReady(EngineEntry engine, string cacheFolder)
     {
         if (EngineOptions.Kind(engine) != EngineKind.Victory)
@@ -133,6 +359,48 @@ static class GameLaunch
             return;
         Directory.CreateDirectory(cacheFolder);
         File.WriteAllText(Path.Combine(cacheFolder, "shaders-stamp.txt"), VictoryShaderStamp(engine));
+    }
+
+    // warm ya hecho para este exe/perfil. No volver a warm en cada Lanzar.
+    public static bool PipelinesReady(EngineEntry engine, string cacheFolder)
+    {
+        var kind = EngineOptions.Kind(engine);
+        if (kind is not (EngineKind.Victory or EngineKind.JaxeNvidia or EngineKind.JaxeAmd))
+            return false;
+        if (!HasPipelineBook(cacheFolder))
+            return false;
+
+        var expected = PipelineStamp(engine);
+        var stamp = Path.Combine(cacheFolder, "pipelines-stamp.txt");
+        try
+        {
+            if (File.Exists(stamp) &&
+                string.Equals(File.ReadAllText(stamp).Trim(), expected, StringComparison.Ordinal))
+                return true;
+
+            // Caché ya calentada (warm-done del motor) con el mismo exe/perfil → adoptar y no rehacer.
+            var warmDone = Path.Combine(cacheFolder, "pipelines", "warm-done.txt");
+            if (!File.Exists(warmDone) || new FileInfo(warmDone).Length == 0)
+                return false;
+            if (kind == EngineKind.Victory && !VictoryShadersReady(engine, cacheFolder))
+                return false;
+
+            MarkPipelinesReady(engine, cacheFolder);
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    public static void MarkPipelinesReady(EngineEntry engine, string cacheFolder)
+    {
+        var kind = EngineOptions.Kind(engine);
+        if (kind is not (EngineKind.Victory or EngineKind.JaxeNvidia or EngineKind.JaxeAmd))
+            return;
+        Directory.CreateDirectory(cacheFolder);
+        File.WriteAllText(Path.Combine(cacheFolder, "pipelines-stamp.txt"), PipelineStamp(engine));
     }
 
     public static void StopVictoryToolProcesses() =>
@@ -195,6 +463,19 @@ static class GameLaunch
         var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(exe)));
         var rays = engine.Rays is "software" or "hardware" ? "rt" : "nort";
         return hash + "|" + engine.Console + "|" + rays;
+    }
+
+    static string PipelineStamp(EngineEntry engine)
+    {
+        var exe = FindEngineExe(engine);
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(exe)));
+        if (EngineOptions.Kind(engine) == EngineKind.Victory)
+        {
+            var rays = engine.Rays is "software" or "hardware" ? "rt" : "nort";
+            return hash + "|" + engine.Console + "|" + rays;
+        }
+
+        return hash + "|" + engine.Console;
     }
 
     public static async Task RunToolAsync(
@@ -332,14 +613,15 @@ static class GameLaunch
     {
         if (EngineOptions.Kind(engine) == EngineKind.Darner)
         {
-            // Compilar todo: preload = shaders + warm (como el F1 del motor).
-            return ["preload", gameFolder];
+            // F1 PRELOAD SHADERS = `darner preload <folder> --all` (preload_ui.rs).
+            // Sin --all: si hay lista used corta, warm hace 0 y el juego abre a ~0 FPS.
+            return ["preload", gameFolder, "--all"];
         }
 
         if (arguments.Count > 0 && arguments[0].Equals("shaders", StringComparison.OrdinalIgnoreCase))
         {
             if (EngineOptions.Kind(engine) == EngineKind.Victory)
-                return ["shaders", gameFolder, "--jobs", "20"];
+                return ["shaders", gameFolder, "--jobs", "16"];
             var archive = Path.Combine(gameFolder, "shaders.rpf");
             return ["shaders", File.Exists(archive) ? archive : gameFolder];
         }
@@ -348,7 +630,11 @@ static class GameLaunch
              arguments[0].Equals("prepare", StringComparison.OrdinalIgnoreCase)))
         {
             if (EngineOptions.Kind(engine) == EngineKind.Victory)
-                return ["warm", "--used", "--jobs", "20"];
+            {
+                // Siempre warm completo. --used dejaba 2–3 y tirones en juego.
+                // VI-BR original: --jobs 16 (shaders.log / warm.log).
+                return ["warm", "--jobs", "16"];
+            }
             return ["warm"];
         }
         return arguments;
@@ -435,7 +721,7 @@ static class GameLaunch
                 ?? throw new InvalidOperationException("No está play-*.ps1 en " + ConfigStore.InstallFolder(engine) + "\\scripts.");
             EnsureJaxeMenuFile(engine);
             ApplyJaxePlayArgs(info, engine, script, gameExe, warmOnly: false);
-            // Compilar shaders/pipelines es por botón; al Lanzar no re-precompile.
+            // Precompile va por la barra/logs del launcher (PlayAsync). Acá no repetir ni mostrar PS.
             info.ArgumentList.Add("-NoPrecompile");
             info.CreateNoWindow = true;
         }
@@ -445,10 +731,27 @@ static class GameLaunch
             info.ArgumentList.Add(gameExe);
             if (engine.Console != "series-x")
                 info.ArgumentList.Add("--series-s");
-            // Sin --preload acá: eso es Compilar todo. En cada Lanzar te volvía a calentar.
+            var dlss = engine.Image.Trim().ToLowerInvariant();
+            if (dlss is "off" or "native" or "")
+                dlss = "off";
+            else if (dlss is not ("dlaa" or "quality" or "balanced" or "performance" or "ultraperformance"))
+                dlss = "performance";
+            info.ArgumentList.Add("--dlss");
+            info.ArgumentList.Add(dlss);
+            if (engine.Fps is "30" or "60" or "120")
+            {
+                info.ArgumentList.Add("--fps");
+                info.ArgumentList.Add(engine.Fps);
+            }
+
+            // RTX 30: sin DLSS frame gen nativo. F1 / MFG después.
+            // Sin --preload acá: eso es Compilar todo / PlayAsync.
+            info.RedirectStandardInput = true;
+            info.CreateNoWindow = true;
         }
         else if (arguments.Length == 0)
         {
+            // Victory de fábrica: run + PlayBase (no VIvidia `play`).
             info.ArgumentList.Add("run");
             info.ArgumentList.Add(gameExe);
             info.ArgumentList.Add("--execute");
@@ -602,6 +905,7 @@ static class GameLaunch
                     info.Environment["JAXE_FG_REFLEX"] = "0";
                 else
                     info.Environment.Remove("JAXE_FG_REFLEX");
+                ApplyNvidiaStreamline(engine, info);
                 break;
             case EngineKind.JaxeAmd:
                 info.Environment["JAXE_TITLE_FPS"] = engine.Fps is "30" or "60" or "120" ? engine.Fps : "40";
@@ -611,9 +915,14 @@ static class GameLaunch
                 break;
             case EngineKind.Victory:
                 ApplyVictory(engine, info);
+                // Streamline solo si la UI pide DLSS; nativo = UPSCALER=6 (PlayBase).
+                if (WantsNvidiaDlss(engine))
+                    ApplyNvidiaStreamline(engine, info);
                 break;
             case EngineKind.Darner:
                 info.Environment["DARNER_PIPELINE_BOOK"] = "1";
+                info.Environment["DARNER_HOME"] = DarnerHome();
+                ApplyNvidiaStreamline(engine, info);
                 break;
         }
     }

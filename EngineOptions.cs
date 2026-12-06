@@ -49,9 +49,10 @@ static class EngineOptions
                 engine.Panel = true;
                 break;
             default:
-                engine.Image = "native";
+                // Darner: mismo preset sensato que rig --write en RTX 3070.
+                engine.Image = "performance";
                 engine.FrameGen = false;
-                engine.Fps = "30";
+                engine.Fps = "uncapped";
                 break;
         }
     }
@@ -73,9 +74,20 @@ static class EngineOptions
             EngineKind.JaxeAmd => console + ", " + engine.Fps + " fps, " + rays + ", " + (engine.Borderless ? "pantalla completa" : "ventana"),
             EngineKind.Victory => console + ", " + (engine.Image == "dlss" ? "DLSS" : "nativo") + ", " + FpsText(engine.Fps)
                 + ", " + (engine.Rays == "off" ? "sin ray tracing" : "ray tracing") + ", " + (engine.Panel ? "panel F3" : "sin panel"),
+            EngineKind.Darner => console + ", DLSS " + DarnerDlss(engine.Image) + ", " + FpsText(engine.Fps),
             _ => console,
         };
     }
+
+    public static string DarnerDlss(string image) => image.Trim().ToLowerInvariant() switch
+    {
+        "off" or "native" => "off",
+        "dlaa" => "dlaa",
+        "quality" => "quality",
+        "balanced" => "balanced",
+        "ultraperformance" => "ultra perf",
+        _ => "performance",
+    };
 
     public static string NvidiaImage(string image) => image switch
     {
