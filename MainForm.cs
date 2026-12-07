@@ -69,13 +69,12 @@ sealed class MainForm : Form
         Font = new Font("Consolas", 9f),
     };
     FlowLayoutPanel? _actionsPanel;
-    RoundButton? _shadersButton;
-    RoundButton? _pipelinesButton;
-    RoundButton? _compileAllButton;
+    RoundButton? _manualCompileButton;
     RoundButton? _cancelButton;
     RoundButton? _playButton;
     readonly Panel _configPark = new() { Visible = false };
     Form? _configPopup;
+    Form? _manualCompilePopup;
     readonly Dictionary<string, FrostCard> _cards = new(StringComparer.OrdinalIgnoreCase);
     readonly string _logFile;
     readonly Image _fondo;
@@ -86,6 +85,7 @@ sealed class MainForm : Form
     long _jobStart;
     string _jobKind = "";
     int? _knownTotal;
+    bool _shaderCountBusy;
 
     public MainForm()
     {
@@ -378,7 +378,7 @@ sealed class MainForm : Form
 
         Controls.Add(_configPark);
 
-        // Fila fija: Configuración + compile (según motor) + Lanzar.
+        // Fila fija: Configuración + Compilación manual (popup) + Lanzar.
         var panel = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
@@ -388,12 +388,8 @@ sealed class MainForm : Form
         _actionsPanel = panel;
         panel.Controls.Add(MakeButton("Configuración", (_, _) => OpenConfigPopup()));
         panel.Controls.Add(MakeButton("Conseguir DLSS", async (_, _) => await EnsureDlssAsync()));
-        _shadersButton = MakeButton("Compilar shaders", async (_, _) => await CompileAsync("Shaders", ["shaders", _gamePath.Text.Trim()]));
-        panel.Controls.Add(_shadersButton);
-        _pipelinesButton = MakeButton("Compilar pipelines", async (_, _) => await CompileAsync("Pipelines", ["pipelines"]));
-        panel.Controls.Add(_pipelinesButton);
-        _compileAllButton = MakeButton("Compilar todo", async (_, _) => await CompileAsync("Todo", ["shaders", _gamePath.Text.Trim()]));
-        panel.Controls.Add(_compileAllButton);
+        _manualCompileButton = MakeButton("Compilación manual", (_, _) => OpenManualCompilePopup());
+        panel.Controls.Add(_manualCompileButton);
         _cancelButton = MakeButton("Cancelar", (_, _) => CancelCompile());
         panel.Controls.Add(_cancelButton);
         _playButton = MakeButton("Lanzar", async (_, _) => await PlayAsync());
@@ -480,6 +476,121 @@ sealed class MainForm : Form
         _configPopup = popup;
         popup.Show(this);
         // Por si el SO ignora CenterScreen al primer Show.
+        popup.Location = new Point(
+            Math.Max(0, Left + (Width - popup.Width) / 2),
+            Math.Max(0, Top + (Height - popup.Height) / 2));
+    }
+
+    void OpenManualCompilePopup()
+    {
+        if (_current is null)
+        {
+            Say("Elegí un motor.");
+            return;
+        }
+
+        if (_job is not null)
+        {
+            Say("Esperá a que termine la descarga o la compilación.");
+            return;
+        }
+
+        if (_manualCompilePopup is not null)
+        {
+            _manualCompilePopup.Activate();
+            return;
+        }
+
+        var kind = EngineOptions.Kind(_current);
+        var darner = kind == EngineKind.Darner;
+        var pipelinesOk = !darner && PipelinesButtonEnabled(_current);
+
+        var host = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            Padding = new Padding(16, 16, 16, 8),
+            BackColor = Color.FromArgb(28, 14, 36),
+        };
+        var hint = new Label
+        {
+            Text = darner
+                ? "Darner usa un solo preload (shaders + pipelines)."
+                : "Compilación manual · " + _current.Name,
+            AutoSize = true,
+            ForeColor = Color.FromArgb(220, 210, 230),
+            Margin = new Padding(0, 0, 0, 12),
+            MaximumSize = new Size(360, 0),
+        };
+        host.Controls.Add(hint);
+
+        void ClosePopup()
+        {
+            _manualCompilePopup?.Close();
+        }
+
+        if (darner)
+        {
+            var all = MakeButton("Compilar todo", async (_, _) =>
+            {
+                ClosePopup();
+                await CompileAsync("Todo", ["shaders", _gamePath.Text.Trim()]);
+            });
+            all.Width = 200;
+            host.Controls.Add(all);
+        }
+        else
+        {
+            var shaders = MakeButton("Compilar shaders", async (_, _) =>
+            {
+                ClosePopup();
+                await CompileAsync("Shaders", ["shaders", _gamePath.Text.Trim()]);
+            });
+            shaders.Width = 200;
+            host.Controls.Add(shaders);
+
+            var pipelines = MakeButton("Compilar pipelines", async (_, _) =>
+            {
+                ClosePopup();
+                await CompileAsync("Pipelines", ["pipelines"]);
+            });
+            pipelines.Width = 200;
+            pipelines.Enabled = pipelinesOk;
+            if (!pipelinesOk)
+                pipelines.Text = "Compilar pipelines (sin book)";
+            host.Controls.Add(pipelines);
+        }
+
+        var cancel = MakeButton("Cerrar", (_, _) => ClosePopup());
+        cancel.Width = 120;
+        var buttons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 52,
+            FlowDirection = FlowDirection.RightToLeft,
+            Padding = new Padding(14, 6, 14, 10),
+            BackColor = Color.FromArgb(28, 14, 36),
+        };
+        buttons.Controls.Add(cancel);
+
+        var popup = new Form
+        {
+            Text = "Compilación manual · " + _current.Name,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterScreen,
+            ShowInTaskbar = false,
+            MinimizeBox = false,
+            MaximizeBox = false,
+            BackColor = Color.FromArgb(28, 14, 36),
+            ForeColor = Color.White,
+            ClientSize = new Size(400, darner ? 150 : 190),
+        };
+        popup.Controls.Add(host);
+        popup.Controls.Add(buttons);
+        popup.FormClosed += (_, _) => _manualCompilePopup = null;
+        _manualCompilePopup = popup;
+        popup.Show(this);
         popup.Location = new Point(
             Math.Max(0, Left + (Width - popup.Width) / 2),
             Math.Max(0, Top + (Height - popup.Height) / 2));
@@ -769,32 +880,38 @@ sealed class MainForm : Form
                 var startFiles = GameLaunch.CountShaderCacheFiles(cache);
                 _shaderBaseline = startFiles;
                 Tech("Shaders en caché al empezar: " + startFiles);
-                diskWatch = new System.Windows.Forms.Timer { Interval = 1000 };
-                diskWatch.Tick += (_, _) =>
+                diskWatch = new System.Windows.Forms.Timer { Interval = 750 };
+                diskWatch.Tick += async (_, _) =>
                 {
-                    if (_job is null || _meterPhase != "shaders")
+                    if (_job is null || _meterPhase != "shaders" || _shaderCountBusy)
                         return;
-                    var files = GameLaunch.CountShaderCacheFiles(cache);
-                    _shadersSeen = Math.Max(_shadersSeen, files);
-                    // Progreso = archivos NUEVOS de esta corrida, no el total absoluto de la caché.
-                    var gained = Math.Max(0, files - startFiles);
-                    if (gained <= 0)
+                    _shaderCountBusy = true;
+                    try
                     {
-                        // Solo _meterStage: si se escribe _meter.Text acá, pelea con _clock→PaintMeter (titila).
-                        _meterStage = files > 0
-                            ? "Shaders en caché (" + Count(files) + ") · esperando progreso…"
-                            : "Compilando shaders… Puede tardar varios minutos";
-                        PaintMeter();
-                        return;
-                    }
+                        // Fuera del UI: enumerar miles de shaders en el hilo de la barra la congela.
+                        var files = await Task.Run(() => GameLaunch.CountShaderCacheFiles(cache));
+                        if (_job is null || _meterPhase != "shaders")
+                            return;
+                        _shadersSeen = Math.Max(_shadersSeen, files);
+                        var gained = Math.Max(0, files - startFiles);
+                        if (gained <= 0)
+                        {
+                            _meterStage = files > 0
+                                ? "Shaders en caché (" + Count(files) + ") · preparando…"
+                                : "Compilando shaders… Puede tardar varios minutos";
+                            PaintMeter();
+                            return;
+                        }
 
-                    _done = gained;
-                    if (_knownTotal is not > 0)
-                        _knownTotal = Math.Max(gained + 500, 1000);
-                    else if (gained >= _knownTotal.Value)
-                        _knownTotal = gained + 500;
-                    _meterStage = "Traduciendo shaders… Puede tardar varios minutos";
-                    PaintMeter();
+                        _done = gained;
+                        EnsureShaderMeterTotal(cache, gained);
+                        _meterStage = "Traduciendo shaders… Puede tardar varios minutos";
+                        PaintMeter();
+                    }
+                    finally
+                    {
+                        _shaderCountBusy = false;
+                    }
                 };
                 diskWatch.Start();
             }
@@ -1017,6 +1134,16 @@ sealed class MainForm : Form
             }
             if (!Directory.Exists(_config.GamePath))
                 throw new InvalidOperationException("Elegí la carpeta de GTA VI.");
+
+            var warn = MessageBox.Show(
+                this,
+                "Se compilarán los shaders y los pipelines. Puede tardar bastante…\n\n¿Continuar?",
+                "Lanzar · " + _current.Name,
+                MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Information);
+            if (warn != DialogResult.OK)
+                return;
+
             var cache = GameLaunch.CacheFor(_current, _config.CachePath);
             var tight = GameLaunch.LowMemoryWarning();
             if (tight != null)
@@ -1175,6 +1302,7 @@ sealed class MainForm : Form
         _sawPipelinePhase = false;
         // Totales de corridas anteriores solo como pista; el progreso es de ESTA corrida.
         _knownTotal = null;
+        _shaderCountBusy = false;
         _shaderBaseline = GameLaunch.CountShaderCacheFiles(cache);
         _progress.Value = 0;
         _progress.Marquee = true;
@@ -1433,10 +1561,21 @@ sealed class MainForm : Form
         }
 
         _done = gained;
-        if (_knownTotal is not > 0)
-            _knownTotal = Math.Max(gained + 500, 1000);
+        EnsureShaderMeterTotal(cache, gained);
         _meterStage = "Traduciendo shaders… Puede tardar varios minutos";
         PaintMeter();
+    }
+
+    // % + ETA visibles. Total: el del motor si vino; si no, shader-total.txt; si no, piso 25000 y crece.
+    void EnsureShaderMeterTotal(string cache, int gained)
+    {
+        if (gained <= 0)
+            return;
+        var saved = ReadTotal(cache, "Shaders");
+        var floor = saved is > 0 ? saved.Value : 25000;
+        var need = Math.Max(floor, gained + Math.Max(2000, gained / 5));
+        if (_knownTotal is not > 0 || _knownTotal.Value < need)
+            _knownTotal = need;
     }
 
     void NotePipelines(string line, string cache)
@@ -1581,32 +1720,17 @@ sealed class MainForm : Form
 
     void UpdateActionButtons()
     {
-        // JAXE y Victory: shaders + pipelines separados. Darner: Compilar todo.
-        var kind = _current is null ? EngineKind.Victory : EngineOptions.Kind(_current);
-        var jaxeLikeVictory = kind is EngineKind.JaxeNvidia or EngineKind.JaxeAmd or EngineKind.Victory;
-        var compileAll = kind == EngineKind.Darner;
         var busy = _job is not null;
+        var hasMotor = _current is not null;
 
-        if (_shadersButton is not null)
+        if (_manualCompileButton is not null)
         {
-            _shadersButton.Visible = jaxeLikeVictory;
-            _shadersButton.Enabled = jaxeLikeVictory && !busy;
-        }
-        if (_pipelinesButton is not null)
-        {
-            _pipelinesButton.Visible = jaxeLikeVictory;
-            _pipelinesButton.Enabled = jaxeLikeVictory && !busy &&
-                (_current is null || PipelinesButtonEnabled(_current));
-        }
-        if (_compileAllButton is not null)
-        {
-            _compileAllButton.Visible = compileAll;
-            _compileAllButton.Enabled = compileAll && !busy;
+            _manualCompileButton.Visible = hasMotor;
+            _manualCompileButton.Enabled = hasMotor && !busy;
         }
         if (_cancelButton is not null)
         {
-            // Mismo aspecto en todos; al apretar cancela el compile de ESE motor.
-            _cancelButton.Visible = _current is not null;
+            _cancelButton.Visible = hasMotor;
             _cancelButton.Enabled = busy;
         }
         if (_playButton is not null)
@@ -1758,10 +1882,11 @@ sealed class ThemeBar : Control
             ControlStyles.ResizeRedraw |
             ControlStyles.Opaque,
             true);
-        Height = 18;
+        Height = 22;
+        MinimumSize = new Size(120, 22);
         _anim.Tick += (_, _) =>
         {
-            _phase = (_phase + 4) % Math.Max(1, Width * 2);
+            _phase = (_phase + 6) % Math.Max(1, Width * 2);
             Invalidate();
         };
     }
@@ -1819,14 +1944,14 @@ sealed class ThemeBar : Control
 
         if (_marquee)
         {
-            var chunk = Math.Max(40, Width / 4);
+            var chunk = Math.Max(56, Width / 3);
             var x = (_phase % Math.Max(1, Width + chunk)) - chunk;
             using var brush = new SolidBrush(Fill);
             g.FillRectangle(brush, x, 0, chunk, Height);
         }
         else if (_value > 0)
         {
-            var w = Math.Max(3, (int)Math.Round(Width * (_value / 100.0)));
+            var w = Math.Max(4, (int)Math.Round(Width * (_value / 100.0)));
             using var brush = new SolidBrush(Fill);
             g.FillRectangle(brush, 0, 0, w, Height);
         }
