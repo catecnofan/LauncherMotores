@@ -86,6 +86,8 @@ sealed class MainForm : Form
     string _jobKind = "";
     int? _knownTotal;
     bool _shaderCountBusy;
+    int _launchesInProgress;
+    int _runningGames;
 
     public MainForm()
     {
@@ -136,7 +138,12 @@ sealed class MainForm : Form
         root.Controls.Add(BuildBottom(), 0, 4);
         root.Controls.Add(_tech, 0, 5);
         var techButton = MakeButton("Log técnico", (_, _) => ToggleTech(root));
-        root.Controls.Add(techButton, 0, 6);
+        var footer = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
+        footer.Controls.Add(techButton);
+        var updateButton = MakeButton("Buscar actualizaciones", async (sender, _) =>
+            await CheckForLauncherUpdateAsync((RoundButton)sender!));
+        footer.Controls.Add(updateButton);
+        root.Controls.Add(footer, 0, 6);
 
         var console = GameLaunch.SuggestedConsole(out var consoleReason);
         foreach (var engine in _config.Engines)
@@ -210,6 +217,70 @@ sealed class MainForm : Form
             var parameters = base.CreateParams;
             parameters.ExStyle |= composited;
             return parameters;
+        }
+    }
+
+    async Task CheckForLauncherUpdateAsync(RoundButton button)
+    {
+        if (_job is not null)
+        {
+            Say("Esperá a que termine la descarga o la compilación.");
+            return;
+        }
+
+        button.Enabled = false;
+        try
+        {
+            var manager = LauncherUpdates.CreateManager();
+            if (!manager.IsInstalled)
+            {
+                Say("Instalá el launcher con el instalador para activar las actualizaciones.");
+                return;
+            }
+
+            Say("Buscando actualizaciones del launcher…");
+            var update = await manager.CheckForUpdatesAsync();
+            if (IsDisposed)
+                return;
+            if (update is null)
+            {
+                Say("El launcher está actualizado.");
+                return;
+            }
+
+            var version = update.TargetFullRelease.Version;
+            if (MessageBox.Show(this, $"La versión {version} está disponible. ¿Descargar y reiniciar el launcher?",
+                "Actualizar launcher", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
+            {
+                Say("Actualización pospuesta.");
+                return;
+            }
+
+            Say($"Descargando la versión {version}…");
+            await manager.DownloadUpdatesAsync(update);
+            if (IsDisposed)
+                return;
+            if (_job is not null || _launchesInProgress > 0 || _runningGames > 0)
+            {
+                Say("Actualización descargada. Volvé a buscar actualizaciones cuando termine la tarea o se cierre el juego.");
+                return;
+            }
+
+            manager.WaitExitThenApplyUpdates(update.TargetFullRelease);
+            Close();
+        }
+        catch (Exception error)
+        {
+            if (!IsDisposed)
+            {
+                Tech(error.ToString());
+                Say("No se pudo actualizar el launcher. Podés volver a intentarlo.");
+            }
+        }
+        finally
+        {
+            if (!button.IsDisposed)
+                button.Enabled = true;
         }
     }
 
@@ -1122,6 +1193,7 @@ sealed class MainForm : Form
 
     async Task PlayAsync()
     {
+        _launchesInProgress++;
         try
         {
             Persist();
@@ -1223,9 +1295,10 @@ sealed class MainForm : Form
                 }));
             }
 
-            process.EnableRaisingEvents = true;
+            _runningGames++;
             process.Exited += (_, _) => BeginInvoke(() =>
             {
+                _runningGames--;
                 UpdatePipelinesButtonState();
                 var code = process.ExitCode;
                 Tech(name + " terminó con código " + code + " (0x" + unchecked((uint)code).ToString("X8") + ").");
@@ -1234,6 +1307,7 @@ sealed class MainForm : Form
                     : "El juego se cerró solo. El detalle está en el log técnico.");
                 process.Dispose();
             });
+            process.EnableRaisingEvents = true;
             Say("Juego abierto.");
             Tech("pid " + process.Id + " · caché " + cache);
         }
@@ -1241,6 +1315,10 @@ sealed class MainForm : Form
         {
             Say("No se pudo abrir el juego.");
             Tech(ex.ToString());
+        }
+        finally
+        {
+            _launchesInProgress--;
         }
     }
 
